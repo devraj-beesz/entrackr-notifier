@@ -1,0 +1,28 @@
+name: Entrackr News Checker
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python entrackr_notifier.py
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      - name: Save seen news
+        run: |
+          git config user.name "entrackr-bot"
+          git config user.email "bot@entrackr.local"
+          git add seen.json
+          git commit -m "Update seen news" || echo "no changes"
+          git push || echo "push failed"
