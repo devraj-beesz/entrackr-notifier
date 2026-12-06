@@ -1,0 +1,553 @@
+"""
+Reel Maker v1 - turns startup news into ready-to-post 9:16 Instagram Reels.
+
+Pipeline: pick top stories -> Gemini writes a 25-sec script -> AI voice (edge-tts, fallback Gemini TTS)
+          -> animated background + word-by-word captions -> ffmpeg builds MP4 -> Telegram sendVideo
+
+Run:  python reel_maker.py            (needs ffmpeg; pip install edge-tts pillow numpy imageio-ffmpeg)
+"""
+import os, sys, json, re, time, shutil, subprocess, asyncio, base64, wave
+import urllib.request, urllib.parse, urllib.error
+from datetime import datetime
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import entrackr_notifier as N
+
+# ================= CONFIG =================
+BRAND = os.getenv("REEL_BRAND", "STARTUP NEWS")          # shown at top of every reel
+REELS_PER_RUN = int(os.getenv("REELS_PER_RUN", "1"))      # reels created per run
+LOOKBACK_HOURS = float(os.getenv("REEL_LOOKBACK_HOURS", "24"))
+VOICE = os.getenv("REEL_VOICE", "en-IN-PrabhatNeural")   # edge-tts voice
+VOICE_RATE = os.getenv("REEL_VOICE_RATE", "+10%")
+W, H, FPS = 1080, 1920, 30
+GAP = 0.35                                                # pause between hook and body (sec)
+OUT_DIR = os.getenv("REEL_OUT_DIR", os.path.join(HERE, "reels"))
+FONT_BOLD = os.getenv("REEL_FONT_BOLD", os.path.join(HERE, "fonts", "Poppins-ExtraBold.ttf"))
+FONT_SEMI = os.getenv("REEL_FONT_SEMI", os.path.join(HERE, "fonts", "Poppins-SemiBold.ttf"))
+REELS_FILE = os.path.join(HERE, "reels.json")            # history of reels already made
+SCRIPT_FILE = os.getenv("REEL_SCRIPT_FILE", "")           # optional: use this JSON script instead of AI
+ONLY_LINK = os.getenv("REEL_ONLY_LINK", "")               # optional: make a reel only for this article link
+
+YELLOW, WHITE, GREY, TEAL, DARK = (255, 214, 10), (255, 255, 255), (184, 192, 216), (25, 226, 140), (8, 12, 32)
+DEFAULT_TAGS = ["#startups", "#startupnews", "#funding", "#venturecapital", "#india", "#entrepreneur",
+                "#technews", "#business", "#ipo", "#founders"]
+AMOUNT_RE = re.compile(
+    r'(?:[$₹]|Rs\.?|USD|INR)\s?\d[\d,]*(?:\.\d+)?\s?(?:Lakh\s+Crore|Lakh\s+Cr|Crore|Million|Billion|Lakh|Mn|Bn|Cr|K)\b', re.I)
+
+# ================= SMALL HELPERS =================
+def ffmpeg_path():
+    exe = shutil.which("ffmpeg")
+    if exe: return exe
+    import imageio_ffmpeg
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+def font_file(preferred):
+    """Uses the bundled font; if missing, downloads it (Google Fonts, OFL); else falls back."""
+    if os.path.exists(preferred): return preferred
+    try:
+        os.makedirs(os.path.dirname(preferred), exist_ok=True)
+        url = "https://github.com/google/fonts/raw/main/ofl/poppins/" + os.path.basename(preferred)
+        req = urllib.request.Request(url, headers={"User-Agent": N.UA})
+        with urllib.request.urlopen(req, timeout=30) as r, open(preferred, "wb") as f:
+            f.write(r.read())
+        return preferred
+    except Exception as e:
+        print(f"  font download failed ({e}), using system font")
+        for p in ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                  "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"]:
+            if os.path.exists(p): return p
+        return None
+
+def load_font(path, size):
+    return ImageFont.truetype(path, size) if path else ImageFont.load_default(size=size)
+
+def load_reels():
+    if os.path.exists(REELS_FILE):
+        try:
+            with open(REELS_FILE) as f: return json.load(f)
+        except Exception: return {}
+    return {}
+
+def save_reels(d):
+    if len(d) > 1000:
+        keys = sorted(d, key=lambda k: d[k])[-1000:]
+        d = {k: d[k] for k in keys}
+    with open(REELS_FILE, "w") as f: json.dump(d, f, indent=1)
+
+def norm_amount(a):
+    return (a or "").replace("₹", "Rs ").strip()
+
+def amount_value(amt):
+    """Rough USD value in millions, for ranking only."""
+    m = re.search(r'\d[\d,]*(?:\.\d+)?', amt)
+    if not m: return 0.0
+    num = float(m.group(0).replace(",", ""))
+    a = amt.lower()
+    if "lakh crore" in a or "lakh cr" in a: return num * 100 * 0.12
+    if "crore" in a or re.search(r'\bcr\b', a): return num * 0.12
+    if "billion" in a or re.search(r'\bbn\b', a): return num * 1000
+    if "lakh" in a: return num * 0.012
+    if re.search(r'\dk\b', a): return num * 0.001
+    return num
+
+def audio_duration(path):
+    out = subprocess.run([ffmpeg_path(), "-i", path], capture_output=True, text=True).stderr
+    m = re.search(r"Duration: (\d+):(\d+):(\d+\.\d+)", out)
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else 0.0
+
+def gemini_json(prompt, temperature=0.6):
+    key = N.GEMINI_API_KEY
+    if not key: return None
+    payload = {"contents": [{"parts": [{"text": prompt}]}],
+               "generationConfig": {"temperature": temperature, "maxOutputTokens": 800}}
+    data = json.dumps(payload).encode()
+    for model in N.GEMINI_MODELS:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+        for attempt in range(2):
+            try:
+                req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=40) as r:
+                    resp = json.loads(r.read().decode())
+                txt = resp["candidates"][0]["content"]["parts"][0]["text"].strip()
+                txt = re.sub(r'^```json\s*|```\s*$', '', txt, flags=re.MULTILINE).strip()
+                m = re.search(r'\{.*\}', txt, flags=re.DOTALL)
+                return json.loads(m.group(0)) if m else None
+            except urllib.error.HTTPError as e:
+                if e.code == 404: break
+                if e.code == 429 and attempt == 0:
+                    print("  Gemini rate limit, waiting 25s..."); time.sleep(25); continue
+                print(f"  Gemini HTTP {e.code}"); return None
+            except Exception as e:
+                print(f"  Gemini error: {e}"); return None
+    return None
+
+# ================= 1. PICK STORIES =================
+def collect_candidates(hours):
+    cutoff = time.time() - hours * 3600
+    made = load_reels()
+    out = []
+    for src in N.SOURCES:
+        if not src.get("enabled", True): continue
+        label = f"{src['name']} ({src['category']})"
+        try:
+            if src["type"] == "scrape":
+                items = [i for i in N.parse_scrape(N.fetch_text(src["url"]), src) if i["ts"] >= cutoff][:6]
+                for it in items:
+                    h = N.fetch_text(it["link"])
+                    it["title"] = N.get_meta(h, "og:title") or it["title"]
+                    it["text"] = N.merge_text(N.get_meta(h, "og:description"),
+                                              N.jsonld_article_body(h) or N.paragraph_text(h))[:6000]
+                items = [i for i in items if i["title"]]
+            else:
+                items = N.fetch_source(src, set())[0]
+        except Exception as e:
+            print(f"  FAILED {label}: {e}"); continue
+        fresh = [i for i in items if i.get("title") and i.get("ts", 0) >= cutoff and i["link"] not in made]
+        print(f"{label}: {len(fresh)} fresh")
+        out.extend(fresh)
+    uniq, keys = [], set()
+    for it in out:
+        k = re.sub(r'\W+', '', it["title"].lower())[:40]
+        if k in keys: continue
+        keys.add(k); uniq.append(it)
+    return uniq
+
+def score(it):
+    title, text = it["title"], (it.get("text") or "")[:600]
+    s = 0.0
+    m = AMOUNT_RE.search(title) or AMOUNT_RE.search(text[:300])
+    if m:
+        s += 3 + min(3.0, amount_value(m.group(0)) / 50.0)
+    if re.search(r'rais|fund|ipo|acquir|invest', title, re.I): s += 2
+    if re.search(r'unicorn|record|first|biggest|surge|jump|falls|shut|layoff|exit', title, re.I): s += 1
+    if N.is_report(it): s += 1
+    return s
+
+def pick_stories(cands, n):
+    ranked = sorted(cands, key=lambda i: (-score(i), -i["ts"]))
+    top = ranked[:12]
+    if ONLY_LINK:
+        return [i for i in top if i["link"] == ONLY_LINK]
+    if N.GEMINI_API_KEY and len(top) > n:
+        listing = "\n".join(f"{k}. [{i['source']}] {i['title']}" for k, i in enumerate(top))
+        data = gemini_json(f"""Pick the {n} most Instagram-Reel-worthy startup news stories from this list.
+Prefer: big funding amounts, IPOs, acquisitions, surprising numbers, well-known founders/investors.
+Return ONLY JSON: {{"picks":[indices]}}
+{listing}""", temperature=0.2)
+        try:
+            idx = [int(x) for x in data.get("picks", []) if 0 <= int(x) < len(top)][:n]
+            if idx:
+                print(f"  AI picked: {idx}")
+                return [top[i] for i in idx]
+        except Exception: pass
+    return top[:n]
+
+# ================= 2. SCRIPT =================
+def make_script(item):
+    if SCRIPT_FILE and os.path.exists(SCRIPT_FILE):
+        with open(SCRIPT_FILE) as f:
+            print("  Using script from file:", SCRIPT_FILE)
+            return json.load(f)
+    prompt = f"""Write a 25-second Instagram Reel script for this startup news. English, punchy, spoken style.
+Return ONLY valid JSON (no markdown):
+{{
+ "hook": "max 8 words, bold question or statement that stops scrolling",
+ "body": ["3 or 4 short sentences, max 12 words each. Facts only: who, how much, investors, what the company does"],
+ "cta": "max 8 words, e.g. Follow for daily startup news",
+ "amount": "headline money figure like $3.5 Mn or Rs 7.5 Cr, else empty string",
+ "caption": "2-3 line Instagram caption with the key facts and source credit",
+ "hashtags": ["8-10 relevant hashtags starting with #"]
+}}
+Use digits for numbers (e.g. "$3.5 million", "Rs 7.5 crore") so the on-screen captions look good.
+Source: {item['source']}
+Headline: {item['title']}
+Article: {(item.get('text') or '')[:4000]}"""
+    data = gemini_json(prompt)
+    if data and isinstance(data.get("body"), list) and data.get("hook"):
+        words = len(data["hook"].split()) + sum(len(b.split()) for b in data["body"]) + len(str(data.get("cta", "")).split())
+        if words <= 95:
+            data["hook"] = " ".join(str(data["hook"]).split()[:9])
+            data["amount"] = norm_amount(str(data.get("amount", "")))
+            print(f"  AI script: {words} words")
+            return data
+    print("  Using fallback script")
+    title, text = item["title"], item.get("text") or ""
+    sents = [s.strip() for s in re.split(r'(?<=[.!?])\s+', text) if 30 < len(s.strip()) < 150][:3] or [title]
+    m = AMOUNT_RE.search(title) or AMOUNT_RE.search(text[:400])
+    return {"hook": " ".join(title.split()[:8]), "body": sents, "cta": "Follow for daily startup news",
+            "amount": norm_amount(m.group(0)) if m else "", "caption": f"{title}\n\nSource: {item['source']}",
+            "hashtags": DEFAULT_TAGS}
+
+# ================= 3. VOICE =================
+def estimate_words(text, dur):
+    ws = text.split()
+    weights = [len(w) + 2 for w in ws]
+    total = sum(weights) or 1
+    out, t = [], 0.0
+    for w, wt in zip(ws, weights):
+        d = dur * wt / total
+        out.append({"w": w, "s": t, "e": t + d}); t += d
+    return out
+
+async def _edge_tts(text, path):
+    import edge_tts
+    c = edge_tts.Communicate(text, VOICE, rate=VOICE_RATE, boundary="WordBoundary")
+    words, audio = [], b""
+    async for ch in c.stream():
+        if ch["type"] == "audio": audio += ch["data"]
+        elif ch["type"] == "WordBoundary":
+            words.append({"w": ch["text"], "s": ch["offset"] / 1e7, "e": (ch["offset"] + ch["duration"]) / 1e7})
+    with open(path, "wb") as f: f.write(audio)
+    return words
+
+def gemini_tts(text, path):
+    key = N.GEMINI_API_KEY
+    if not key: raise RuntimeError("No TTS available")
+    for model in ["gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts"]:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+        payload = {"contents": [{"parts": [{"text": text}]}],
+                   "generationConfig": {"responseModalities": ["AUDIO"],
+                                        "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Kore"}}}}}
+        try:
+            req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=60) as r: resp = json.loads(r.read().decode())
+            data = base64.b64decode(resp["candidates"][0]["content"]["parts"][0]["inlineData"]["data"])
+            with wave.open(path, "wb") as wf:
+                wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(24000); wf.writeframes(data)
+            return estimate_words(text, len(data) / 2 / 24000)
+        except Exception as e:
+            print(f"  Gemini TTS {model} failed: {e}")
+    raise RuntimeError("TTS failed")
+
+def align_words(text, bwords):
+    """edge-tts word timings have no punctuation; map them back to the original tokens."""
+    toks = text.split()
+    norm = lambda s: re.sub(r'\W+', '', s.lower())
+    out, ti = [], 0
+    for b in bwords:
+        nb = norm(b["w"])
+        if not nb:
+            continue
+        for k in range(ti, min(ti + 4, len(toks))):
+            nt = norm(toks[k])
+            if nt and (nt == nb or nt.startswith(nb) or nb.startswith(nt)):
+                out.append({"w": toks[k], "s": b["s"], "e": b["e"]}); ti = k + 1
+                break
+        else:
+            out.append(b)
+    return out or bwords
+
+def tts(text, base):
+    """Returns (audio_path, words). Tries edge-tts, falls back to Gemini TTS."""
+    mp3 = base + ".mp3"
+    for attempt in range(3):
+        try:
+            words = asyncio.run(_edge_tts(text, mp3))
+            if os.path.getsize(mp3) > 1000 and words:
+                return mp3, align_words(text, words)
+        except Exception as e:
+            print(f"  edge-tts attempt {attempt+1} failed: {e}"); time.sleep(3)
+    wav = base + ".wav"
+    print("  Falling back to Gemini TTS")
+    return wav, gemini_tts(text, wav)
+
+def concat_audio(paths, out_wav, gap=GAP, tail=0.8):
+    """Joins audio parts with a real silent gap between them (keeps caption timing accurate)."""
+    cmd = [ffmpeg_path(), "-y"]
+    for p in paths: cmd += ["-i", p]
+    filt = ""
+    for i in range(len(paths)):
+        filt += f"[{i}:a]aformat=sample_fmts=fltp:channel_layouts=mono"
+        if i > 0: filt += f",adelay={int(gap * 1000)}:all=1"
+        filt += f"[a{i}];"
+    filt += "".join(f"[a{i}]" for i in range(len(paths)))
+    filt += f"concat=n={len(paths)}:v=0:a=1,apad=pad_dur={tail}[out]"
+    cmd += ["-filter_complex", filt, "-map", "[out]", "-ar", "24000", out_wav]
+    subprocess.run(cmd, check=True, capture_output=True)
+
+# ================= 4. VIDEO =================
+def wrap_text(text, font, max_w):
+    lines, cur = [], ""
+    for w in text.split():
+        test = (cur + " " + w).strip()
+        if font.getlength(test) <= max_w: cur = test
+        else:
+            if cur: lines.append(cur)
+            cur = w
+    if cur: lines.append(cur)
+    return lines
+
+class Background:
+    """Animated gradient with two moving glows (computed at 1/3 size, upscaled)."""
+    def __init__(self):
+        self.w, self.h = W // 3, H // 3
+        yy, xx = np.mgrid[0:self.h, 0:self.w].astype(np.float32)
+        self.xx, self.yy = xx / self.w, yy / self.h
+        g = self.yy[..., None]
+        self.base = np.array(DARK, np.float32) * (1 - g) + np.array([30, 10, 52], np.float32) * g
+        rng = np.random.default_rng(7)
+        self.noise = rng.integers(-2, 3, size=(H, W, 1), dtype=np.int16)
+        # faint dot grid
+        self.dots = np.zeros((self.h, self.w), np.float32)
+        self.dots[::14, ::14] = 1.0
+
+    def frame(self, t):
+        cx, cy = 0.30 + 0.22 * np.sin(t * 0.45), 0.26 + 0.10 * np.cos(t * 0.37)
+        d = (self.xx - cx) ** 2 + ((self.yy - cy) * 1.78) ** 2
+        img = self.base + np.exp(-d / 0.045)[..., None] * np.array([0, 150, 150], np.float32) * 0.75
+        cx, cy = 0.72 + 0.20 * np.cos(t * 0.33), 0.70 + 0.12 * np.sin(t * 0.41)
+        d = (self.xx - cx) ** 2 + ((self.yy - cy) * 1.78) ** 2
+        img = img + np.exp(-d / 0.06)[..., None] * np.array([170, 40, 190], np.float32) * 0.55
+        img = img + self.dots[..., None] * np.array([40, 50, 80], np.float32)
+        arr = np.clip(img, 0, 255).astype(np.uint8)
+        big = np.asarray(Image.fromarray(arr).resize((W, H), Image.BICUBIC), dtype=np.int16)
+        return np.clip(big + self.noise, 0, 255).astype(np.uint8)
+
+def centered_lines(draw, lines, font, y, fill, line_h, stroke=0):
+    for ln in lines:
+        w = font.getlength(ln)
+        draw.text(((W - w) / 2, y), ln, font=font, fill=fill, stroke_width=stroke, stroke_fill=(0, 0, 0))
+        y += line_h
+    return y
+
+def make_top_layer(source, date_str, f_semi):
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    bw = f_semi.getlength(BRAND) + 70
+    d.rounded_rectangle(((W - bw) / 2, 120, (W + bw) / 2, 204), radius=42, fill=YELLOW + (255,))
+    d.text(((W - f_semi.getlength(BRAND)) / 2, 131), BRAND, font=f_semi, fill=(15, 15, 25))
+    sub = f"{source.upper()}   •   {date_str.upper()}"
+    d.text(((W - f_semi.getlength(sub)) / 2, 232), sub, font=f_semi, fill=GREY + (255,))
+    return layer
+
+def make_headline_layer(text, font):
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    lines = wrap_text(text.upper(), font, 930)
+    size = font.size
+    path = getattr(font, "path", None)
+    while len(lines) > 4 and size > 56 and path:
+        size -= 6
+        font = ImageFont.truetype(path, size)
+        lines = wrap_text(text.upper(), font, 930)
+    line_h = int(size * 1.16)
+    y = 440 + (4 - len(lines)) * line_h // 2
+    centered_lines(d, lines, font, y, WHITE + (255,), line_h, stroke=5)
+    return layer
+
+def make_chip(text, font, bg, fg=(10, 14, 28)):
+    tw = font.getlength(text)
+    img = Image.new("RGBA", (int(tw) + 90, font.size + 54), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((0, 0, img.width - 1, img.height - 1), radius=(img.height // 2), fill=bg + (255,))
+    d.text(((img.width - tw) / 2, 20), text, font=font, fill=fg + (255,))
+    return img
+
+def render_chunk(words, hi, font, max_w=950):
+    space = font.getlength(" ")
+    lines, cur, cur_w = [], [], 0.0
+    for i, w in enumerate(words):
+        ww = font.getlength(w)
+        if cur and cur_w + space + ww > max_w:
+            lines.append(cur); cur, cur_w = [], 0.0
+        cur.append((i, w, ww)); cur_w += (space if cur_w else 0) + ww
+    if cur: lines.append(cur)
+    line_h, pad_x, pad_y = int(font.size * 1.22), 46, 34
+    bw = int(max(sum(ww for _, _, ww in l) + space * (len(l) - 1) for l in lines)) + 2 * pad_x
+    bh = line_h * len(lines) + 2 * pad_y
+    img = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((0, 0, bw - 1, bh - 1), radius=44, fill=(0, 0, 0, 175))
+    y = pad_y
+    for l in lines:
+        lw = sum(ww for _, _, ww in l) + space * (len(l) - 1)
+        x = (bw - lw) / 2
+        for i, w, ww in l:
+            d.text((x, y), w, font=font, fill=(YELLOW if i == hi else WHITE) + (255,),
+                   stroke_width=6, stroke_fill=(0, 0, 0))
+            x += ww + space
+        y += line_h
+    return img
+
+def build_chunks(words, max_words=3):
+    chunks, cur = [], []
+    for i, w in enumerate(words):
+        cur.append(i)
+        end_sentence = bool(re.search(r'[.!?]$', w["w"]))
+        if len(cur) >= max_words or end_sentence or (len(cur) >= 2 and re.search(r',$', w["w"])):
+            if end_sentence and len(cur) == 1 and chunks and len(chunks[-1]) < 4:
+                chunks[-1].extend(cur)          # avoid lonely one-word caption
+            else:
+                chunks.append(cur)
+            cur = []
+    if cur: chunks.append(cur)
+    for k, c in enumerate(chunks):
+        c_start = words[c[0]]["s"]
+        c_end = words[chunks[k + 1][0]]["s"] if k + 1 < len(chunks) else words[c[-1]]["e"] + 0.5
+        chunks[k] = {"idx": c, "s": c_start, "e": c_end}
+    return chunks
+
+def render_video(item, script, words, audio_wav, out_mp4, body_start):
+    bold, semi = font_file(FONT_BOLD), font_file(FONT_SEMI)
+    f_head = load_font(bold, 86)
+    f_cap = load_font(bold, 92)
+    f_semi = load_font(semi, 44)
+    f_chip = load_font(bold, 64)
+    f_small = load_font(semi, 32)
+    top = make_top_layer(item["source"], datetime.now(N.IST).strftime("%d %b %Y"), f_semi)
+    head = make_headline_layer(script["hook"], f_head)
+    chip = make_chip(script.get("amount", ""), f_chip, TEAL) if script.get("amount") else None
+    chunks = build_chunks(words)
+    variants = {k: [render_chunk([words[i]["w"].upper() for i in c["idx"]], hi, f_cap) for hi in range(len(c["idx"]))]
+                for k, c in enumerate(chunks)}
+    bg = Background()
+    dur = audio_duration(audio_wav)
+    total = int((dur + 0.5) * FPS)
+    os.makedirs(os.path.dirname(out_mp4), exist_ok=True)
+    cmd = [ffmpeg_path(), "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
+           "-i", audio_wav, "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+           "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", out_mp4]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    for f in range(total):
+        t = f / FPS
+        img = Image.fromarray(bg.frame(t))
+        img.paste(top, (0, 0), top)
+        if t < 0.45:                                   # headline pop-in
+            k = 0.82 + 0.18 * (t / 0.45)
+            small = head.resize((int(W * k), int(H * k)), Image.BILINEAR)
+            img.paste(small, ((W - small.width) // 2, (H - small.height) // 2), small)
+        else:
+            img.paste(head, (0, 0), head)
+        if chip and t >= body_start:                   # money chip (above headline)
+            y = 300 + int(40 * max(0.0, 1 - (t - body_start) / 0.3))
+            img.paste(chip, ((W - chip.width) // 2, y), chip)
+        for k, c in enumerate(chunks):                 # captions
+            if c["s"] <= t < c["e"]:
+                hi = 0
+                for j, wi in enumerate(c["idx"]):
+                    if t >= words[wi]["s"]: hi = j
+                im = variants[k][hi]
+                img.paste(im, ((W - im.width) // 2, 1250 - im.height // 2), im)
+                break
+        d = ImageDraw.Draw(img)                         # progress bar + credit
+        d.rectangle((0, 1812, W, 1822), fill=(40, 46, 70))
+        d.rectangle((0, 1812, int(W * min(1.0, t / max(dur, 0.1))), 1822), fill=YELLOW)
+        credit = f"SOURCE: {item['source'].upper()}   •   LINK IN CAPTION"
+        d.text(((W - f_small.getlength(credit)) / 2, 1846), credit, font=f_small, fill=GREY)
+        proc.stdin.write(img.tobytes())
+    proc.stdin.close()
+    proc.wait()
+    return out_mp4
+
+# ================= 5. TELEGRAM =================
+def send_video(path, caption):
+    if not N.TELEGRAM_BOT_TOKEN or not N.TELEGRAM_CHAT_ID:
+        print(f"[DRY RUN] Would send video {path}\n{caption}\n---")
+        return False
+    url = f"https://api.telegram.org/bot{N.TELEGRAM_BOT_TOKEN}/sendVideo"
+    boundary = "----ReelBoundary"
+    fields = {"chat_id": N.TELEGRAM_CHAT_ID, "caption": caption[:1024], "width": W, "height": H,
+              "supports_streaming": "true"}
+    body = b""
+    for k, v in fields.items():
+        body += f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode()
+    with open(path, "rb") as fh:
+        body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"video\"; filename=\"reel.mp4\"\r\n"
+                 f"Content-Type: video/mp4\r\n\r\n").encode() + fh.read() + b"\r\n"
+    body += f"--{boundary}--\r\n".encode()
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    try:
+        with urllib.request.urlopen(req, timeout=180) as r:
+            print(f"  Telegram video sent: {r.status}")
+            return True
+    except Exception as e:
+        print(f"  Telegram video failed: {e}")
+        return False
+
+# ================= MAIN =================
+def main():
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Reel Maker - scanning feeds (last {LOOKBACK_HOURS:g}h)...")
+    cands = collect_candidates(LOOKBACK_HOURS)
+    print(f"Fresh candidates: {len(cands)}")
+    if not cands:
+        print("Nothing new to turn into a reel."); return
+    picks = pick_stories(cands, REELS_PER_RUN)
+    made = load_reels()
+    for item in picks:
+        print(f"\n=== {item['source']}: {item['title'][:80]}")
+        try:
+            base = os.path.join(OUT_DIR, "tmp_" + re.sub(r'\W+', '_', item["title"])[:30])
+            os.makedirs(OUT_DIR, exist_ok=True)
+            script = make_script(item)
+            hook_audio, _ = tts(script["hook"], base + "_hook")
+            body_text = " ".join(script["body"]) + " " + script.get("cta", "")
+            body_audio, words = tts(body_text, base + "_body")
+            wav = base + ".wav"
+            concat_audio([hook_audio, body_audio], wav)
+            offset = audio_duration(hook_audio) + GAP
+            for w in words: w["s"] += offset; w["e"] += offset
+            if os.getenv("REEL_DEBUG"): print("  timings:", [(w["w"], round(w["s"], 2)) for w in words])
+            out = os.path.join(OUT_DIR, "reel_" + time.strftime("%Y%m%d_%H%M%S") + ".mp4")
+            print("  Rendering video...")
+            render_video(item, script, words, wav, out, offset)
+            for p in (hook_audio, body_audio, wav):
+                try: os.remove(p)
+                except Exception: pass
+            tags = " ".join(script.get("hashtags") or DEFAULT_TAGS)
+            caption = (f"🎬 <b>Ready to post!</b>\n\n{script['hook']}\n\n{script.get('caption', '')}\n\n"
+                       f"{tags}\n\n📰 Source: {item['source']}\n🔗 {item['link']}")
+            sent = send_video(out, caption)
+            print(f"  Saved: {out}")
+        except Exception as e:
+            print(f"  FAILED to make reel: {e}")
+            continue
+        if sent or not (N.TELEGRAM_BOT_TOKEN and N.TELEGRAM_CHAT_ID):
+            made[item["link"]] = time.strftime("%Y-%m-%d")     # only mark done when delivered
+            save_reels(made)
+    print(f"\nDone. {len(picks)} reel(s) created.")
+
+if __name__ == "__main__":
+    main()
