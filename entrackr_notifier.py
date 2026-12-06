@@ -1,14 +1,18 @@
 """
-Entrackr News Notifier v2 - with AI Summary (Google Gemini Free)
-Checks https://entrackr.com/rss/categories/news every run
-Sends AI summary + link to Telegram
+Entrackr News Notifier v3 - News + Report (Weekly Funding Report) with AI Summary
+Feeds:
+ - News: https://entrackr.com/rss/categories/news
+ - Report: https://entrackr.com/rss/categories/report  (Weekly/Monthly Funding Reports)
 """
 import os, json, re, html, time
 import urllib.request, urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime
 
-RSS_URL = "https://entrackr.com/rss/categories/news"
+RSS_FEEDS = [
+    ("News", "https://entrackr.com/rss/categories/news"),
+    ("Report", "https://entrackr.com/rss/categories/report"),
+]
 SEEN_FILE = os.path.join(os.path.dirname(__file__), "seen.json")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
@@ -24,8 +28,8 @@ def load_seen():
 def save_seen(seen):
     with open(SEEN_FILE, "w") as f: json.dump(list(seen), f)
 
-def fetch_rss():
-    req = urllib.request.Request(RSS_URL, headers={"User-Agent": "Mozilla/5.0 EntrackrNotifier/2.0"})
+def fetch_rss(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 EntrackrNotifier/3.0"})
     with urllib.request.urlopen(req, timeout=20) as r:
         return r.read()
 
@@ -33,7 +37,7 @@ def strip_html(text):
     text = re.sub(r'<[^>]+>', ' ', text or '')
     return html.unescape(text).strip()
 
-def parse_items(xml_bytes):
+def parse_items(xml_bytes, category):
     root = ET.fromstring(xml_bytes)
     items = []
     for item in root.findall(".//item"):
@@ -43,31 +47,60 @@ def parse_items(xml_bytes):
         desc_raw = item.findtext("description") or ""
         desc_text = strip_html(desc_raw)
         if link:
-            items.append({"title": title, "link": link, "pubDate": pub, "description": desc_text})
+            items.append({"title": title, "link": link, "pubDate": pub, "description": desc_text, "category": category})
     return items
+
+def fetch_all():
+    all_items = []
+    for cat, url in RSS_FEEDS:
+        try:
+            items = parse_items(fetch_rss(url), cat)
+            print(f"{cat}: found {len(items)} items")
+            all_items.extend(items)
+        except Exception as e:
+            print(f"Failed to fetch {cat} feed: {e}")
+    return all_items
 
 def escape_html(s):
     return html.escape(s or "", quote=False)
 
-def summarize_with_gemini(title, text):
+def is_weekly_report(item):
+    t = (item.get("title") or "").lower()
+    return item.get("category") == "Report" and ("weekly" in t or "funding and acquisitions" in t or "funding report" in t or "this week" in t)
+
+def summarize_with_gemini(item):
     if not GEMINI_API_KEY:
         return None
-    text = (text or "")[:4000]
-    prompt = f"""You are a startup news summarizer for Indian startup ecosystem.
-Given the headline and article, return ONLY valid JSON (no markdown, no extra text) with these fields:
-- "catchy_headline": catchy, short headline max 12 words, same meaning as original but punchier
-- "amount": funding/IPO amount mentioned (e.g. "$35 Mn", "Rs 200 Cr", "Rs 1,494 Cr IPO") or "Not disclosed" if none
-- "investors": investor names / lead investor / who is involved, or "Not disclosed" if none. Keep short.
-- "summary": 2-3 short sentences, max 45 words total. Must include: what happened, how much money, who invested, what company does / why it matters. Simple English.
-- "sector": sector like Fintech, Healthtech, Agritech, Edtech, Ecommerce, etc or "General"
+    title = item["title"]
+    text = (item.get("description") or "")[:5000]
+    if is_weekly_report(item):
+        prompt = f"""You are a startup funding report summarizer for Entrackr Weekly Funding Report.
+Return ONLY valid JSON (no markdown) with:
+- "catchy_headline": catchy headline max 12 words, e.g. "17 Startups Raise $208 Mn This Week"
+- "amount": total amount raised this week/month (e.g. "$208.81 Mn", "$857 Mn")
+- "investors": top 2-3 deals / biggest funding rounds this week (company + amount), short
+- "summary": 3-4 short sentences, max 60 words. Must include: total raised, number of deals, growth vs last week if mentioned, top deals, acquisitions/appointments if any. Simple English.
+- "sector": "Funding Report"
 
 Headline: {title}
 Article: {text}
+Return JSON: {{"catchy_headline":"...","amount":"...","investors":"...","summary":"...","sector":"Funding Report"}}
+"""
+    else:
+        prompt = f"""You are a startup news summarizer for Indian startup ecosystem.
+Return ONLY valid JSON (no markdown) with:
+- "catchy_headline": catchy, short headline max 12 words
+- "amount": funding/IPO amount or "Not disclosed"
+- "investors": investor names / who is involved or "Not disclosed"
+- "summary": 2-3 short sentences, max 45 words. Include what happened, how much, who invested, what company does.
+- "sector": Fintech, Healthtech, Agritech, Edtech, Ecommerce, etc or "General"
 
-Return JSON like: {{"catchy_headline":"...","amount":"...","investors":"...","summary":"...","sector":"..."}}
+Headline: {title}
+Article: {text}
+Return JSON: {{"catchy_headline":"...","amount":"...","investors":"...","summary":"...","sector":"..."}}
 """
     url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}"
-    payload = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.3, "maxOutputTokens": 400}}
+    payload = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.3, "maxOutputTokens": 500}}
     data = json.dumps(payload).encode()
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
     try:
@@ -83,22 +116,25 @@ Return JSON like: {{"catchy_headline":"...","amount":"...","investors":"...","su
         print(f"Gemini failed: {e}")
         return None
 
-def fallback_summary(title, text):
+def fallback_summary(item):
+    title = item["title"]
+    text = item.get("description") or ""
     amount = "Not disclosed"
-    m = re.search(r'(\$\s?\d+(\.\d+)?\s?(Mn|Million|Billion|Cr))|(Rs\.?\s?\d+[\d,]*\s?(Cr|crore|Mn|Million))', text or "", re.I)
+    m = re.search(r'(\$\s?\d+(\.\d+)?\s?(Mn|Million|Billion|Cr))|(Rs\.?\s?\d+[\d,]*\s?(Cr|crore|Mn|Million))', text, re.I)
     if m: amount = m.group(0).strip()
-    sentences = re.split(r'(?<=[.!?])\s+', (text or "").strip())
+    sentences = re.split(r'(?<=[.!?])\s+', text.strip())
     summary = " ".join(sentences[:2])[:300]
     if len(summary) > 280: summary = summary[:280].rsplit(' ',1)[0] + "..."
-    return {"catchy_headline": title, "amount": amount, "investors": "See article for details", "summary": summary, "sector": "General"}
+    sector = "Funding Report" if is_weekly_report(item) else "General"
+    return {"catchy_headline": title, "amount": amount, "investors": "See article for details", "summary": summary, "sector": sector}
 
 def get_summary(item):
-    ai = summarize_with_gemini(item["title"], item["description"])
+    ai = summarize_with_gemini(item)
     if ai and ai.get("summary"):
-        print("AI summary generated")
+        print(f"AI summary generated for: {item['title'][:60]}")
         return ai
-    print("Using fallback summary (no AI key or AI failed)")
-    return fallback_summary(item["title"], item["description"])
+    print("Using fallback summary")
+    return fallback_summary(item)
 
 def format_message(item, s):
     headline = escape_html(s.get("catchy_headline") or item["title"])
@@ -106,12 +142,14 @@ def format_message(item, s):
     investors = escape_html(s.get("investors") or "Not disclosed")
     summary = escape_html(s.get("summary") or "")
     sector = escape_html(s.get("sector") or "")
+    cat = item.get("category", "News")
+    icon = "📊" if cat == "Report" else "📰"
     lines = []
-    lines.append(f"📰 <b>{headline}</b>")
-    if sector and sector.lower() != "general":
-        lines.append(f"🏷️ Sector: {sector}")
+    lines.append(f"{icon} <b>{headline}</b>")
+    lines.append(f"📂 Category: {cat}" + (f" | 🏷️ {sector}" if sector and sector.lower() not in ("general", cat.lower()) else ""))
     lines.append(f"💰 Amount: {amount}")
-    lines.append(f"👥 Investors / Involved: {investors}")
+    label = "Top Deals:" if is_weekly_report(item) else "Investors / Involved:"
+    lines.append(f"👥 {label} {investors}")
     lines.append(f"📝 <b>Summary:</b> {summary}")
     lines.append(f"🔗 Read full news: {item['link']}")
     lines.append(f"🕒 {escape_html(item['pubDate'])}")
@@ -119,7 +157,7 @@ def format_message(item, s):
 
 def send_telegram(text):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print(f"[DRY RUN - No Telegram credentials] Would send:\n{text}\n---")
+        print(f"[DRY RUN] Would send:\n{text}\n---")
         return False
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     data = urllib.parse.urlencode({"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": False}).encode()
@@ -129,33 +167,36 @@ def send_telegram(text):
         return True
 
 def main():
-    print(f"[{datetime.now().isoformat()}] Checking Entrackr RSS (v2 AI)...")
-    items = parse_items(fetch_rss())
-    print(f"Found {len(items)} items in feed")
+    print(f"[{datetime.now().isoformat()}] Checking Entrackr RSS v3 (News+Report)...")
+    items = fetch_all()
+    print(f"Total items from all feeds: {len(items)}")
     seen = load_seen()
-    is_first_run = len(seen) == 0
-    new_items = [i for i in items if i["link"] not in seen]
-    if is_first_run:
-        print("First run: marking existing as seen")
-        for i in items: seen.add(i["link"])
-        save_seen(seen)
-        if items:
-            latest = items[0]
-            s = get_summary(latest)
-            msg = "✅ <b>Entrackr AI Notifier Connected!</b>\n\n" + format_message(latest, s)
-            send_telegram(msg)
-        return
-    if not new_items:
+    by_cat = {}
+    for i in items: by_cat.setdefault(i["category"], []).append(i)
+    to_notify = []
+    for cat, cat_items in by_cat.items():
+        cat_seen = [i for i in cat_items if i["link"] in seen]
+        cat_new = [i for i in cat_items if i["link"] not in seen]
+        if len(cat_seen) == 0 and len(cat_new) > 0:
+            print(f"First run for {cat} feed: notifying only latest")
+            to_notify.append(cat_new[0])
+            for i in cat_items: seen.add(i["link"])
+        else:
+            to_notify.extend(cat_new)
+            for i in cat_new: seen.add(i["link"])
+    if not to_notify:
         print("No new news.")
+        save_seen(seen)
         return
-    for item in reversed(new_items):
+    for item in to_notify:
         s = get_summary(item)
         msg = format_message(item, s)
+        if len(seen) <= 40 and len(to_notify) <= 2:
+            msg = "✅ <b>Entrackr AI Notifier Connected!</b>\n\n" + msg
         send_telegram(msg)
-        seen.add(item["link"])
         time.sleep(1)
     save_seen(seen)
-    print(f"Sent {len(new_items)} new notification(s)")
+    print(f"Sent {len(to_notify)} new notification(s)")
 
 if __name__ == "__main__":
     main()
