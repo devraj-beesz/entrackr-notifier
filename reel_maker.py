@@ -1,8 +1,11 @@
 """
 Reel Maker v1 - turns startup news into ready-to-post 9:16 Instagram Reels.
 
-Pipeline: pick top stories -> Gemini writes a 25-sec script -> AI voice (edge-tts, fallback Gemini TTS)
+Pipeline: pick top stories -> Gemini (with Google Search grounding) writes a full script, up to 120 s
+          -> AI voice (edge-tts, fallback Gemini TTS)
           -> animated background + word-by-word captions -> ffmpeg builds MP4 -> Telegram sendVideo
+
+Defaults: 10 reels per run, each at most 120 seconds (REEL_MAX_SECONDS).
 
 Run:  python reel_maker.py            (needs ffmpeg; pip install edge-tts pillow numpy imageio-ffmpeg)
 """
@@ -10,7 +13,7 @@ import os, sys, json, re, time, shutil, subprocess, asyncio, base64, wave
 import urllib.request, urllib.parse, urllib.error
 from datetime import datetime
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageChops
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -18,7 +21,9 @@ import entrackr_notifier as N
 
 # ================= CONFIG =================
 BRAND = os.getenv("REEL_BRAND", "STARTUP NEWS")          # shown at top of every reel
-REELS_PER_RUN = int(os.getenv("REELS_PER_RUN", "1"))      # reels created per run
+REELS_PER_RUN = int(os.getenv("REELS_PER_RUN", "10"))     # reels created per run
+MAX_SECONDS = float(os.getenv("REEL_MAX_SECONDS", "120"))  # hard cap on one reel's length
+MAX_RUN_SECONDS = float(os.getenv("REEL_MAX_RUN_SECONDS", "16200"))  # stop starting new reels after this
 LOOKBACK_HOURS = float(os.getenv("REEL_LOOKBACK_HOURS", "24"))
 VOICE = os.getenv("REEL_VOICE", "en-IN-PrabhatNeural")   # edge-tts voice
 VOICE_RATE = os.getenv("REEL_VOICE_RATE", "+10%")
@@ -168,9 +173,10 @@ def score(it):
 
 def pick_stories(cands, n):
     ranked = sorted(cands, key=lambda i: (-score(i), -i["ts"]))
-    top = ranked[:12]
+    top = ranked[:max(12, n * 3)]
     if ONLY_LINK:
-        return [i for i in top if i["link"] == ONLY_LINK]
+        return [i for i in ranked if i["link"] == ONLY_LINK][:1]
+    picks = []
     if N.GEMINI_API_KEY and len(top) > n:
         listing = "\n".join(f"{k}. [{i['source']}] {i['title']}" for k, i in enumerate(top))
         data = gemini_json(f"""Pick the {n} most Instagram-Reel-worthy startup news stories from this list.
@@ -178,12 +184,13 @@ Prefer: big funding amounts, IPOs, acquisitions, surprising numbers, well-known 
 Return ONLY JSON: {{"picks":[indices]}}
 {listing}""", temperature=0.2)
         try:
-            idx = [int(x) for x in data.get("picks", []) if 0 <= int(x) < len(top)][:n]
-            if idx:
-                print(f"  AI picked: {idx}")
-                return [top[i] for i in idx]
+            picks = [top[int(x)] for x in data.get("picks", []) if 0 <= int(x) < len(top)][:n]
+            if picks: print(f"  AI picked {len(picks)} of {len(top)}")
         except Exception: pass
-    return top[:n]
+    for it in top:                                   # fill up to n with the next best by score
+        if len(picks) >= n: break
+        if it not in picks: picks.append(it)
+    return picks
 
 # ================= 2. SCRIPT =================
 NUMBER_WORDS = "two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty"
@@ -212,7 +219,7 @@ def gemini_search(prompt):
     if not key: return None
     payload = {"contents": [{"parts": [{"text": prompt}]}],
                "tools": [{"google_search": {}}],
-               "generationConfig": {"temperature": 0.2, "maxOutputTokens": 900}}
+               "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2000}}
     data = json.dumps(payload).encode()
     for model in ["gemini-2.5-flash", "gemini-2.0-flash"]:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
@@ -233,7 +240,7 @@ def gemini_search(prompt):
 def research_facts(item):
     """Finds the concrete facts the headline promises, using web search to fill gaps in the article."""
     prompt = f"""Headline: {item['title']}
-Article: {(item.get('text') or '')[:2500]}
+Article: {(item.get('text') or '')[:6000]}
 
 Find the concrete facts needed to explain this headline fully.
 - If the headline promises a number of items (e.g. "7 IPOs", "5 deals"), list EVERY item with its name and its money value.
@@ -258,12 +265,12 @@ def clean_script(data, list_mode=False):
         return None, 0
     hook = " ".join(str(data["hook"]).split()[:10])
     min_words = 2 if list_mode else 4
-    body = [" ".join(str(b).split()) for b in data["body"] if len(str(b).split()) >= min_words][:12 if list_mode else 6]
+    body = [" ".join(str(b).split()) for b in data["body"] if len(str(b).split()) >= min_words][:40 if list_mode else 18]
     cta = " ".join(str(data.get("cta") or "Follow for daily startup news").split()[:9])
     if len(body) < 3:
         return None, 0
     words = len(hook.split()) + sum(len(b.split()) for b in body) + len(cta.split())
-    lo, hi = (35, 130) if list_mode else (38, 95)
+    lo, hi = (50, 270) if list_mode else (60, 230)
     if not lo <= words <= hi:
         return None, words
     return {"hook": hook, "body": body, "cta": cta,
@@ -283,7 +290,7 @@ def make_script(item):
     if facts:
         item["_sources"] = [str(s) for s in (facts.get("sources") or [])][:3]
         lines = []
-        for f in facts["items"][:10]:
+        for f in facts["items"][:30]:
             nm, val, det = str(f.get("name", "")).strip(), str(f.get("value", "")).strip(), str(f.get("detail", "")).strip()
             if nm: lines.append(f"- {nm}: {val}" + (f" ({det})" if det else ""))
         facts_txt = "\nVerified facts (use these exact names and values, do not change them):\n" + "\n".join(lines)
@@ -292,14 +299,15 @@ def make_script(item):
     else:
         facts_txt = "\n(No extra research available - rely on the article.)"
     if list_mode:
-        prompt = f"""Write a 30-40 second Instagram Reel script for this news.
-The headline promises a list, so the script MUST name every item and its value. After watching, a viewer must be able to answer "which ones, and how much?".
+        prompt = f"""Write the voiceover script for an Instagram Reel on this news.
+The headline promises a list, so the script MUST name EVERY item and its value, one short line each. After watching, a viewer must be able to answer "which ones, and how much?".
 Rules:
 - English, simple spoken language, no jargon.
-- One short line per item in the format "Name, value." (example: "InCred Holdings, Rs 1,494 crore.").
-- If there are more than 7 items, cover the 7 biggest and end with "and N more".
+- Start with one line that sets up the story.
+- Then one short line per item in the format "Name, value." (example: "InCred Holdings, Rs 1,494 crore."). Do not skip any item and do not write "and N more".
 - Keep values exactly as given in the facts. Never invent or round a value.
-- After the list, add one line on why it matters or what happens next.
+- End with one or two lines on why it matters or what happens next.
+- Up to about 220 words in total (roughly 120 seconds).
 
 Return ONLY valid JSON (no markdown):
 {{
@@ -307,35 +315,33 @@ Return ONLY valid JSON (no markdown):
  "body": ["one-line setup", "one line per item: Name, value.", "...", "closing line: why it matters or what happens next"],
  "cta": "max 8 words, e.g. Follow for daily startup news",
  "amount": "single headline money figure, else empty string",
- "caption": "3-5 line Instagram caption listing every item with its value, plus source credit",
+ "caption": "Instagram caption listing every item with its value, plus source credit",
  "hashtags": ["8-10 relevant hashtags starting with #"]
 }}
 Headline: {item['title']}
-Article: {(item.get('text') or '')[:5000]}
+Article: {(item.get('text') or '')[:6000]}
 {facts_txt}"""
     else:
-        prompt = f"""You are a top Indian startup news creator making a 30-second Instagram Reel. Write the script from the article below.
+        prompt = f"""You are a top Indian startup news creator. Write the voiceover script for an Instagram Reel that explains this news completely.
 
 Rules:
-- English, simple spoken language, no jargon. Explain clearly so a first-time viewer understands.
-- Depth matters: use the specific names from the article.
-  * Single-company story: name the company, what it does, the amount, the lead investor, and what the money will be used for.
-  * Multi-company story: name the 2-3 most important companies with their amounts.
-- Never say "several companies" or "some investors" when the article gives names.
-- Write numbers with digits (e.g. "Rs 1,494 crore", "$3.5 million") but use at most 3 money figures in the whole script.
-- Total written words 60-75 (hook + body + cta) so the reel runs about 30-35 seconds.
+- English, simple spoken language, no jargon. A first-time viewer must understand the whole story.
+- Cover the topic completely, in this order: what happened -> the company names and what they do -> all key numbers (amounts, valuations, dates) -> the investors or partners involved -> the background or reason -> what the money will be used for -> why it matters -> what happens next.
+- Use the specific names from the article and facts. Never say "several companies" or "some investors" when names are available.
+- Write numbers with digits (e.g. "Rs 1,494 crore", "$3.5 million").
+- Use as many short sentences as you need, up to about 190 words in total (roughly 110 seconds). Do not stop early if there is more to explain.
 
 Return ONLY valid JSON (no markdown):
 {{
  "hook": "max 9 words, bold statement or question that stops scrolling",
- "body": ["4-5 sentences, each max 14 words, in this order: what happened -> names of the key companies or investors -> important details -> why it matters or what happens next"],
+ "body": ["short sentences, one idea each, in the order above"],
  "cta": "max 8 words, e.g. Follow for daily startup news",
  "amount": "single headline money figure like Rs 6,000 Cr or $3.5 Mn, else empty string",
- "caption": "3-4 line Instagram caption with the key names, numbers and source credit",
+ "caption": "5-8 line Instagram caption with the key names and numbers and source credit",
  "hashtags": ["8-10 relevant hashtags starting with #"]
 }}
 Headline: {item['title']}
-Article: {(item.get('text') or '')[:5000]}
+Article: {(item.get('text') or '')[:6000]}
 {facts_txt}"""
     for attempt in range(2):
         data = gemini_json(prompt, temperature=0.4 if attempt == 0 else 0.2)
@@ -354,11 +360,11 @@ Article: {(item.get('text') or '')[:5000]}
         if re.search(r'ipo|rais|launch|open|acquir|invest|fund|list', s, re.I): sc += 1
         return (-sc, i)
     body, keys = [], []
-    for i in sorted(sorted(range(len(sents)), key=rank)[:(9 if list_mode else 5)]):
+    for i in sorted(sorted(range(len(sents)), key=rank)[:(20 if list_mode else 12)]):
         k = re.sub(r'\W+', ' ', sents[i].lower()).strip()[:60]
         if any(k in x or x in k for x in keys): continue      # skip near-duplicates
         keys.append(k); body.append(sents[i])
-    body = body[:9] or [title]
+    body = body[:20] or [title]
     if list_mode:
         # A list story must read as "Name, value." - rebuild lines around the issue size, not price bands.
         lines, seen = [], set()
@@ -382,7 +388,7 @@ Article: {(item.get('text') or '')[:5000]}
                 if not re.search(r'\b[A-Z][A-Za-z0-9&]+(?:\s+[A-Z][A-Za-z0-9&]+)+', line): continue   # must name a company
                 lines.append(line)
         lines = [x if x[-1] in '.!?' else x + '.' for x in lines]
-        body = lines[:9] or body
+        body = lines[:20] or body
     m = AMOUNT_RE.search(title) or AMOUNT_RE.search(text[:400])
     return {"hook": " ".join(title.split()[:8]), "body": body, "cta": "Follow for daily startup news",
             "amount": norm_amount(m.group(0)) if m else "", "caption": f"{title}\n\nSource: {item['source']}",
@@ -486,13 +492,14 @@ def tts(text, base, rate=None):
     """Returns (audio_path, words). Tries edge-tts, falls back to Gemini TTS."""
     rate = rate or VOICE_RATE
     mp3 = base + ".mp3"
-    for attempt in range(3):
+    for attempt in range(5):
         try:
             words = asyncio.run(_edge_tts(text, mp3, rate))
             if os.path.getsize(mp3) > 1000 and words:
                 return mp3, align_words(text, words)
         except Exception as e:
-            print(f"  edge-tts attempt {attempt+1} failed: {e}"); time.sleep(3)
+            print(f"  edge-tts attempt {attempt+1} failed: {str(e)[:90]}")
+            if attempt < 4: time.sleep([3, 6, 12, 20][attempt])
     wav = base + ".wav"
     print("  Falling back to Gemini TTS")
     return wav, gemini_tts(text, wav)
@@ -528,26 +535,28 @@ class Background:
     def __init__(self):
         self.w, self.h = W // 3, H // 3
         yy, xx = np.mgrid[0:self.h, 0:self.w].astype(np.float32)
-        self.xx, self.yy = xx / self.w, yy / self.h
-        g = self.yy[..., None]
-        self.base = np.array(DARK, np.float32) * (1 - g) + np.array([30, 10, 52], np.float32) * g
+        self.xs, self.ys = xx[0] / self.w, yy[:, 0] / self.h            # 1-D axes: glows are separable
+        g = (yy / self.h)[..., None]
+        dots = np.zeros((self.h, self.w), np.float32)                   # faint dot grid
+        dots[::14, ::14] = 1.0
+        self.base = (np.array(DARK, np.float32) * (1 - g) + np.array([30, 10, 52], np.float32) * g
+                     + dots[..., None] * np.array([40, 50, 80], np.float32))
+        self.c1 = np.array([0, 150, 150], np.float32) * 0.75
+        self.c2 = np.array([170, 40, 190], np.float32) * 0.55
         rng = np.random.default_rng(7)
-        self.noise = rng.integers(-2, 3, size=(H, W, 1), dtype=np.int16)
-        # faint dot grid
-        self.dots = np.zeros((self.h, self.w), np.float32)
-        self.dots[::14, ::14] = 1.0
+        noise = rng.integers(-2, 3, size=(H, W, 1), dtype=np.int16)     # static grain, shifted by +2 so that
+        self.noise = Image.fromarray(np.repeat((noise + 2).astype(np.uint8), 3, axis=2))   # one saturating add restores it
 
     def frame(self, t):
+        """Returns the background for time t as a PIL image (RGB, full size)."""
         cx, cy = 0.30 + 0.22 * np.sin(t * 0.45), 0.26 + 0.10 * np.cos(t * 0.37)
-        d = (self.xx - cx) ** 2 + ((self.yy - cy) * 1.78) ** 2
-        img = self.base + np.exp(-d / 0.045)[..., None] * np.array([0, 150, 150], np.float32) * 0.75
+        g1 = np.exp(-((self.xs - cx) ** 2) / 0.045)[None, :] * np.exp(-(((self.ys - cy) * 1.78) ** 2) / 0.045)[:, None]
         cx, cy = 0.72 + 0.20 * np.cos(t * 0.33), 0.70 + 0.12 * np.sin(t * 0.41)
-        d = (self.xx - cx) ** 2 + ((self.yy - cy) * 1.78) ** 2
-        img = img + np.exp(-d / 0.06)[..., None] * np.array([170, 40, 190], np.float32) * 0.55
-        img = img + self.dots[..., None] * np.array([40, 50, 80], np.float32)
+        g2 = np.exp(-((self.xs - cx) ** 2) / 0.06)[None, :] * np.exp(-(((self.ys - cy) * 1.78) ** 2) / 0.06)[:, None]
+        img = self.base + g1[..., None] * self.c1 + g2[..., None] * self.c2
         arr = np.clip(img, 0, 255).astype(np.uint8)
-        big = np.asarray(Image.fromarray(arr).resize((W, H), Image.BICUBIC), dtype=np.int16)
-        return np.clip(big + self.noise, 0, 255).astype(np.uint8)
+        big = Image.fromarray(arr).resize((W, H), Image.BICUBIC)
+        return ImageChops.add(big, self.noise, scale=1, offset=-2)
 
 def centered_lines(draw, lines, font, y, fill, line_h, stroke=0):
     for ln in lines:
@@ -642,6 +651,12 @@ def render_video(item, script, words, audio_wav, out_mp4, body_start):
     f_small = load_font(semi, 32)
     top = make_top_layer(item["source"], datetime.now(N.IST).strftime("%d %b %Y"), f_semi)
     head = make_headline_layer(script["hook"], f_head)
+    static = Image.alpha_composite(top, head)       # top bar + headline, pasted once per frame
+    sbox = static.getbbox()                         # only the rows that actually have pixels
+    static_crop = static.crop(sbox)
+    credit = f"SOURCE: {item['source'].upper()}   •   LINK IN CAPTION"
+    credit_img = Image.new("RGB", (int(f_small.getlength(credit)) + 4, 48), DARK)
+    ImageDraw.Draw(credit_img).text((2, 2), credit, font=f_small, fill=GREY)
     chip = make_chip(script.get("amount", ""), f_chip, TEAL) if script.get("amount") else None
     chunks = build_chunks(words)
     variants = {k: [render_chunk([words[i]["w"].upper() for i in c["idx"]], hi, f_cap) for hi in range(len(c["idx"]))]
@@ -650,20 +665,24 @@ def render_video(item, script, words, audio_wav, out_mp4, body_start):
     dur = audio_duration(audio_wav)
     total = int((dur + 0.5) * FPS)
     os.makedirs(os.path.dirname(out_mp4), exist_ok=True)
+    if dur > 50:                                    # long reels: keep the file well under Telegram's 50 MB limit
+        venc = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-maxrate", "1400k", "-bufsize", "2800k"]
+    else:
+        venc = ["-c:v", "libx264", "-preset", "medium", "-crf", "20"]
     cmd = [ffmpeg_path(), "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
-           "-i", audio_wav, "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+           "-i", audio_wav] + venc + ["-pix_fmt", "yuv420p",
            "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", out_mp4]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
     for f in range(total):
         t = f / FPS
-        img = Image.fromarray(bg.frame(t))
-        img.paste(top, (0, 0), top)
+        img = bg.frame(t)
         if t < 0.45:                                   # headline pop-in
+            img.paste(top, (0, 0), top)
             k = 0.82 + 0.18 * (t / 0.45)
             small = head.resize((int(W * k), int(H * k)), Image.BILINEAR)
             img.paste(small, ((W - small.width) // 2, (H - small.height) // 2), small)
         else:
-            img.paste(head, (0, 0), head)
+            img.paste(static_crop, (sbox[0], sbox[1]), static_crop)
         if chip and t >= body_start:                   # money chip (above headline)
             y = 300 + int(40 * max(0.0, 1 - (t - body_start) / 0.3))
             img.paste(chip, ((W - chip.width) // 2, y), chip)
@@ -678,8 +697,7 @@ def render_video(item, script, words, audio_wav, out_mp4, body_start):
         d = ImageDraw.Draw(img)                         # progress bar + credit
         d.rectangle((0, 1812, W, 1822), fill=(40, 46, 70))
         d.rectangle((0, 1812, int(W * min(1.0, t / max(dur, 0.1))), 1822), fill=YELLOW)
-        credit = f"SOURCE: {item['source'].upper()}   •   LINK IN CAPTION"
-        d.text(((W - f_small.getlength(credit)) / 2, 1846), credit, font=f_small, fill=GREY)
+        img.paste(credit_img, ((W - credit_img.width) // 2, 1844))
         proc.stdin.write(img.tobytes())
     proc.stdin.close()
     proc.wait()
@@ -711,6 +729,27 @@ def send_video(path, caption):
         return False
 
 # ================= MAIN =================
+def synth(script, base, rate=None):
+    """Voice-over for hook + body. Returns (hook_audio, body_audio, words, total_seconds)."""
+    hook_audio, _ = tts(script["hook"], base + "_hook", rate=rate)
+    body_text = " ".join(script["body"]) + " " + script.get("cta", "")
+    body_audio, words = tts(body_text, base + "_body", rate=rate)
+    return hook_audio, body_audio, words, audio_duration(hook_audio) + GAP + audio_duration(body_audio)
+
+def telegram_captions(item, script, k, n):
+    """Returns (caption_for_the_video, extra_message_or_None). Telegram video captions stop at 1024 characters."""
+    esc = N.escape_html
+    tags = " ".join(script.get("hashtags") or DEFAULT_TAGS)
+    extra = [x for x in (item.get("_sources") or []) if x.lower() not in item["source"].lower()][:2]
+    src_line = "\U0001F4F0 Source: " + esc(item["source"]) + (f" + {esc(', '.join(extra))}" if extra else "")
+    full = (f"\U0001F3AC <b>Ready to post!</b>\n\n{esc(script['hook'])}\n\n{esc(script.get('caption', ''))}\n\n"
+            f"{esc(tags)}\n\n{src_line}\n\U0001F517 {esc(item['link'])}")
+    if len(full) <= 1024:
+        return full, None
+    short = (f"\U0001F3AC <b>Reel {k} of {n}</b>\n\n{esc(script['hook'])}\n\n"
+             f"\U0001F4DD Full caption in the next message.\n\U0001F517 {esc(item['link'])}")
+    return short, full[:4000]
+
 def main():
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Reel Maker - scanning feeds (last {LOOKBACK_HOURS:g}h)...")
     cands = collect_candidates(LOOKBACK_HOURS)
@@ -719,46 +758,52 @@ def main():
         print("Nothing new to turn into a reel."); return
     picks = pick_stories(cands, REELS_PER_RUN)
     made = load_reels()
-    for item in picks:
-        print(f"\n=== {item['source']}: {item['title'][:80]}")
+    started = time.time()
+    done = 0
+    for k, item in enumerate(picks, 1):
+        if k > 1 and time.time() - started > MAX_RUN_SECONDS:
+            print(f"\nTime budget reached - stopping after {k-1} reel(s)."); break
+        print(f"\n=== Reel {k} of {len(picks)} - {item['source']}: {item['title'][:80]}")
         try:
             base = os.path.join(OUT_DIR, "tmp_" + re.sub(r'\W+', '_', item["title"])[:30])
             os.makedirs(OUT_DIR, exist_ok=True)
             script = make_script(item)
-            hook_audio, _ = tts(script["hook"], base + "_hook")
-            body_text = " ".join(script["body"]) + " " + script.get("cta", "")
-            body_audio, words = tts(body_text, base + "_body")
-            total_dur = audio_duration(hook_audio) + GAP + audio_duration(body_audio)
-            limit = 42 if is_list_story(item["title"]) else 38
-            if total_dur > limit:
-                print(f"  Script runs {total_dur:.0f}s - speaking a little faster")
-                hook_audio, _ = tts(script["hook"], base + "_hook", rate="+22%")
-                body_audio, words = tts(body_text, base + "_body", rate="+22%")
+            hook_audio, body_audio, words, total = synth(script, base)
+            for rate in ("+20%", "+35%"):            # keep every reel within the length cap
+                if total <= MAX_SECONDS: break
+                print(f"  Script runs {total:.0f}s - speaking faster ({rate})")
+                hook_audio, body_audio, words, total = synth(script, base, rate)
+            if total > MAX_SECONDS and len(script["body"]) > 3:
+                per_line = (total - audio_duration(hook_audio)) / len(script["body"])
+                drop = min(int((total - MAX_SECONDS) / max(per_line, 0.1)) + 1, len(script["body"]) - 3)
+                print(f"  Still {total:.0f}s - dropping the last {drop} line(s) to fit {MAX_SECONDS:.0f}s")
+                script["body"] = script["body"][:-drop]
+                hook_audio, body_audio, words, total = synth(script, base, "+35%")
+            if total > MAX_SECONDS:
+                print(f"  WARNING: reel is {total:.0f}s, above the {MAX_SECONDS:.0f}s cap")
             wav = base + ".wav"
             concat_audio([hook_audio, body_audio], wav)
             offset = audio_duration(hook_audio) + GAP
             for w in words: w["s"] += offset; w["e"] += offset
             if os.getenv("REEL_DEBUG"): print("  timings:", [(w["w"], round(w["s"], 2)) for w in words])
             out = os.path.join(OUT_DIR, "reel_" + time.strftime("%Y%m%d_%H%M%S") + ".mp4")
-            print("  Rendering video...")
+            print(f"  Rendering video ({total:.0f}s)...")
             render_video(item, script, words, wav, out, offset)
             for p in (hook_audio, body_audio, wav):
                 try: os.remove(p)
                 except Exception: pass
-            tags = " ".join(script.get("hashtags") or DEFAULT_TAGS)
-            extra = [x for x in (item.get("_sources") or []) if x.lower() not in item["source"].lower()][:2]
-            src_line = "📰 Source: " + item["source"] + (f" + {', '.join(extra)}" if extra else "")
-            caption = (f"🎬 <b>Ready to post!</b>\n\n{script['hook']}\n\n{script.get('caption', '')}\n\n"
-                       f"{tags}\n\n{src_line}\n🔗 {item['link']}")
-            sent = send_video(out, caption)
+            cap, extra_msg = telegram_captions(item, script, k, len(picks))
+            sent = send_video(out, cap)
+            if sent and extra_msg: N.send_telegram(extra_msg)
             print(f"  Saved: {out}")
         except Exception as e:
             print(f"  FAILED to make reel: {e}")
             continue
+        done += 1
         if sent or not (N.TELEGRAM_BOT_TOKEN and N.TELEGRAM_CHAT_ID):
             made[item["link"]] = time.strftime("%Y-%m-%d")     # only mark done when delivered
             save_reels(made)
-    print(f"\nDone. {len(picks)} reel(s) created.")
+    print(f"\nDone. {done} of {len(picks)} reel(s) created.")
 
 if __name__ == "__main__":
     main()
