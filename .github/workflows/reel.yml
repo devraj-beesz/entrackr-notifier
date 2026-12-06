@@ -8,9 +8,14 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: daily-reel           # never run two reel jobs at the same time
+  cancel-in-progress: false
+
 jobs:
   reel:
     runs-on: ubuntu-latest
+    timeout-minutes: 340      # 10 long reels can take 1-2 hours
     steps:
       - uses: actions/checkout@v4
 
@@ -21,13 +26,15 @@ jobs:
       - name: Install dependencies
         run: pip install edge-tts pillow numpy imageio-ffmpeg
 
-      - name: Make reel and send to Telegram
+      - name: Make reels and send to Telegram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           REEL_BRAND: "STARTUP NEWS"
-          REELS_PER_RUN: "1"
+          REELS_PER_RUN: "10"            # reels made every day
+          REEL_MAX_SECONDS: "120"        # longest allowed reel
+          REEL_LOOKBACK_HOURS: "36"      # wider window so there are always 10 fresh stories
         run: python reel_maker.py
 
       - name: Save reel history
