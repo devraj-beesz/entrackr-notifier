@@ -1,0 +1,40 @@
+name: Daily Reel
+
+on:
+  schedule:
+    - cron: "30 4 * * *"      # 10:00 AM IST every day
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  reel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install edge-tts pillow numpy imageio-ffmpeg
+
+      - name: Make reel and send to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          REEL_BRAND: "STARTUP NEWS"
+          REELS_PER_RUN: "1"
+        run: python reel_maker.py
+
+      - name: Save reel history
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin main || true
+          git add reels.json
+          git diff --staged --quiet || git commit -m "reel: update history"
+          git push
