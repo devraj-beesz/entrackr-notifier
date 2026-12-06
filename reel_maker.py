@@ -186,38 +186,205 @@ Return ONLY JSON: {{"picks":[indices]}}
     return top[:n]
 
 # ================= 2. SCRIPT =================
+NUMBER_WORDS = "two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty"
+
+def is_list_story(title):
+    """True if the headline promises a list (e.g. '7 IPOs', 'five deals', 'top 10 startups')."""
+    t = (title or "").lower()
+    for m in re.finditer(rf'\b(\d{{1,2}}|{NUMBER_WORDS})\b', t):
+        before = t[max(0, m.start() - 5):m.start()]
+        after = t[m.end():m.end() + 14]
+        if re.search(r'(rs\.?|₹|\$|usd|inr)\s*$', before): continue          # money figure, not a count
+        if re.match(r'\s*(?:%|(?:cr|crore|mn|million|bn|billion|lakh|k)\b)', after): continue
+        return True
+    return False
+
+def ensure_full_text(item):
+    """A short RSS summary is not enough for a deep script - pull the full article first."""
+    if len(item.get("text") or "") < 1500:
+        print("  Fetching full article for better depth...")
+        item["text"] = N.merge_text(item.get("text"), N.fetch_article_text(item["link"]))[:8000]
+    return item
+
+def gemini_search(prompt):
+    """Gemini with Google Search grounding (official API, no scraping). Returns text or None."""
+    key = N.GEMINI_API_KEY
+    if not key: return None
+    payload = {"contents": [{"parts": [{"text": prompt}]}],
+               "tools": [{"google_search": {}}],
+               "generationConfig": {"temperature": 0.2, "maxOutputTokens": 900}}
+    data = json.dumps(payload).encode()
+    for model in ["gemini-2.5-flash", "gemini-2.0-flash"]:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+        try:
+            req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=60) as r: resp = json.loads(r.read().decode())
+            txt = "".join(p.get("text", "") for p in resp["candidates"][0]["content"].get("parts", [])).strip()
+            if txt: return txt
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors="ignore")[:160].replace("\n", " ")
+            print(f"  Search grounding HTTP {e.code} ({model}): {detail}")
+            if e.code == 404: continue
+            return None
+        except Exception as e:
+            print(f"  Search grounding failed: {e}"); return None
+    return None
+
+def research_facts(item):
+    """Finds the concrete facts the headline promises, using web search to fill gaps in the article."""
+    prompt = f"""Headline: {item['title']}
+Article: {(item.get('text') or '')[:2500]}
+
+Find the concrete facts needed to explain this headline fully.
+- If the headline promises a number of items (e.g. "7 IPOs", "5 deals"), list EVERY item with its name and its money value.
+- If it is about one company: company name, what it does, the amount, the investors, and what the money is for.
+Use Google Search to fill any gap the article does not cover. Prefer facts confirmed by more than one source. Never guess a number.
+Return ONLY JSON (no markdown):
+{{"items": [{{"name": "...", "value": "...", "detail": "one short fact or empty"}}], "context": "one sentence of background", "sources": ["website names used"]}}"""
+    txt = gemini_search(prompt)
+    if not txt: return None
+    m = re.search(r'\{.*\}', txt, flags=re.DOTALL)
+    if not m: return None
+    try:
+        data = json.loads(m.group(0))
+        if isinstance(data.get("items"), list) and data["items"]:
+            return data
+    except Exception: pass
+    return None
+
+def clean_script(data, list_mode=False):
+    """Validates and tidies the AI script. Returns (script, word_count) or (None, 0)."""
+    if not data or not isinstance(data.get("body"), list) or not data.get("hook"):
+        return None, 0
+    hook = " ".join(str(data["hook"]).split()[:10])
+    min_words = 2 if list_mode else 4
+    body = [" ".join(str(b).split()) for b in data["body"] if len(str(b).split()) >= min_words][:12 if list_mode else 6]
+    cta = " ".join(str(data.get("cta") or "Follow for daily startup news").split()[:9])
+    if len(body) < 3:
+        return None, 0
+    words = len(hook.split()) + sum(len(b.split()) for b in body) + len(cta.split())
+    lo, hi = (35, 130) if list_mode else (38, 95)
+    if not lo <= words <= hi:
+        return None, words
+    return {"hook": hook, "body": body, "cta": cta,
+            "amount": norm_amount(str(data.get("amount", ""))),
+            "caption": str(data.get("caption", "")).strip(),
+            "hashtags": [str(t) for t in (data.get("hashtags") or DEFAULT_TAGS)][:12]}, words
+
 def make_script(item):
     if SCRIPT_FILE and os.path.exists(SCRIPT_FILE):
         with open(SCRIPT_FILE) as f:
             print("  Using script from file:", SCRIPT_FILE)
             return json.load(f)
-    prompt = f"""Write a 25-second Instagram Reel script for this startup news. English, punchy, spoken style.
+    ensure_full_text(item)
+    list_mode = is_list_story(item["title"])
+    print(f"  Story type: {'LIST (must name every item + value)' if list_mode else 'single story'}")
+    facts = research_facts(item) if N.GEMINI_API_KEY else None
+    if facts:
+        item["_sources"] = [str(s) for s in (facts.get("sources") or [])][:3]
+        lines = []
+        for f in facts["items"][:10]:
+            nm, val, det = str(f.get("name", "")).strip(), str(f.get("value", "")).strip(), str(f.get("detail", "")).strip()
+            if nm: lines.append(f"- {nm}: {val}" + (f" ({det})" if det else ""))
+        facts_txt = "\nVerified facts (use these exact names and values, do not change them):\n" + "\n".join(lines)
+        if facts.get("context"): facts_txt += f"\nBackground: {facts['context']}"
+        print(f"  Research: {len(lines)} fact(s) from article + web search")
+    else:
+        facts_txt = "\n(No extra research available - rely on the article.)"
+    if list_mode:
+        prompt = f"""Write a 30-40 second Instagram Reel script for this news.
+The headline promises a list, so the script MUST name every item and its value. After watching, a viewer must be able to answer "which ones, and how much?".
+Rules:
+- English, simple spoken language, no jargon.
+- One short line per item in the format "Name, value." (example: "InCred Holdings, Rs 1,494 crore.").
+- If there are more than 7 items, cover the 7 biggest and end with "and N more".
+- Keep values exactly as given in the facts. Never invent or round a value.
+- After the list, add one line on why it matters or what happens next.
+
 Return ONLY valid JSON (no markdown):
 {{
- "hook": "max 8 words, bold question or statement that stops scrolling",
- "body": ["3 or 4 short sentences, max 12 words each. Facts only: who, how much, investors, what the company does"],
+ "hook": "max 9 words, bold statement or question that stops scrolling",
+ "body": ["one-line setup", "one line per item: Name, value.", "...", "closing line: why it matters or what happens next"],
  "cta": "max 8 words, e.g. Follow for daily startup news",
- "amount": "headline money figure like $3.5 Mn or Rs 7.5 Cr, else empty string",
- "caption": "2-3 line Instagram caption with the key facts and source credit",
+ "amount": "single headline money figure, else empty string",
+ "caption": "3-5 line Instagram caption listing every item with its value, plus source credit",
  "hashtags": ["8-10 relevant hashtags starting with #"]
 }}
-Use digits for numbers (e.g. "$3.5 million", "Rs 7.5 crore") so the on-screen captions look good.
-Source: {item['source']}
 Headline: {item['title']}
-Article: {(item.get('text') or '')[:4000]}"""
-    data = gemini_json(prompt)
-    if data and isinstance(data.get("body"), list) and data.get("hook"):
-        words = len(data["hook"].split()) + sum(len(b.split()) for b in data["body"]) + len(str(data.get("cta", "")).split())
-        if words <= 95:
-            data["hook"] = " ".join(str(data["hook"]).split()[:9])
-            data["amount"] = norm_amount(str(data.get("amount", "")))
-            print(f"  AI script: {words} words")
-            return data
+Article: {(item.get('text') or '')[:5000]}
+{facts_txt}"""
+    else:
+        prompt = f"""You are a top Indian startup news creator making a 30-second Instagram Reel. Write the script from the article below.
+
+Rules:
+- English, simple spoken language, no jargon. Explain clearly so a first-time viewer understands.
+- Depth matters: use the specific names from the article.
+  * Single-company story: name the company, what it does, the amount, the lead investor, and what the money will be used for.
+  * Multi-company story: name the 2-3 most important companies with their amounts.
+- Never say "several companies" or "some investors" when the article gives names.
+- Write numbers with digits (e.g. "Rs 1,494 crore", "$3.5 million") but use at most 3 money figures in the whole script.
+- Total written words 60-75 (hook + body + cta) so the reel runs about 30-35 seconds.
+
+Return ONLY valid JSON (no markdown):
+{{
+ "hook": "max 9 words, bold statement or question that stops scrolling",
+ "body": ["4-5 sentences, each max 14 words, in this order: what happened -> names of the key companies or investors -> important details -> why it matters or what happens next"],
+ "cta": "max 8 words, e.g. Follow for daily startup news",
+ "amount": "single headline money figure like Rs 6,000 Cr or $3.5 Mn, else empty string",
+ "caption": "3-4 line Instagram caption with the key names, numbers and source credit",
+ "hashtags": ["8-10 relevant hashtags starting with #"]
+}}
+Headline: {item['title']}
+Article: {(item.get('text') or '')[:5000]}
+{facts_txt}"""
+    for attempt in range(2):
+        data = gemini_json(prompt, temperature=0.4 if attempt == 0 else 0.2)
+        script, words = clean_script(data, list_mode)
+        if script:
+            print(f"  AI script: {words} words, {len(script['body'])} lines")
+            return script
+        print(f"  Script attempt {attempt+1} rejected ({words} words), retrying...")
     print("  Using fallback script")
     title, text = item["title"], item.get("text") or ""
-    sents = [s.strip() for s in re.split(r'(?<=[.!?])\s+', text) if 30 < len(s.strip()) < 150][:3] or [title]
+    sents = [s.strip() for s in re.split(r'(?<=[.!?])\s+', text) if 25 < len(s.strip()) < 180]
+    name_re = re.compile(r'\b[A-Z][A-Za-z0-9&]+(?:\s+[A-Z][A-Za-z0-9&]+)+')
+    def rank(i):
+        s = sents[i]
+        sc = (2 if AMOUNT_RE.search(s) else 0) + (2 if name_re.search(s) else 0)
+        if re.search(r'ipo|rais|launch|open|acquir|invest|fund|list', s, re.I): sc += 1
+        return (-sc, i)
+    body, keys = [], []
+    for i in sorted(sorted(range(len(sents)), key=rank)[:(9 if list_mode else 5)]):
+        k = re.sub(r'\W+', ' ', sents[i].lower()).strip()[:60]
+        if any(k in x or x in k for x in keys): continue      # skip near-duplicates
+        keys.append(k); body.append(sents[i])
+    body = body[:9] or [title]
+    if list_mode:
+        # A list story must read as "Name, value." - rebuild lines around the issue size, not price bands.
+        lines, seen = [], set()
+        for s_ in sents:
+            m2 = re.search(r'(?:Rs\s?[\d,.]+|\$[\d,.]+\s?(?:million|billion|mn|bn))[- ]?(?:crore|cr)?\s+(?:IPO|issue|round|fundraise)', s_, re.I)
+            if not m2: continue
+            line = re.sub(r'^(?:The|A|An)\s+', '', s_[:m2.end()].strip())
+            line = re.sub(r'^[A-Z][a-z-]+(?:\s+[a-z-]+){1,3}\s+(?=[A-Z])', '', line)   # drop "Precision components maker "
+            if len(line) > 125 or len(line.split()) < 4: continue
+            key = re.sub(r'\W+', ' ', line.lower())[:40]
+            if key in seen: continue
+            seen.add(key); lines.append(line)
+        if len(lines) < 5:                                # only top up when the clean lines are too few
+            for s_ in sents:
+                if len(lines) >= 7: break
+                m3 = re.search(r'(?:Rs\s?[\d,.]+|\$[\d,.]+\s?(?:million|billion|mn|bn))[- ]?(?:crore|cr)\b', s_, re.I)
+                if not m3 or re.search(r'per share|price band', s_, re.I): continue
+                line = re.sub(r'^(?:The|A|An)\s+', '', s_[:m3.end()].strip())
+                line = re.sub(r'^[A-Z][a-z-]+(?:\s+[a-z-]+){1,3}\s+(?=[A-Z])', '', line)
+                if len(line) > 125 or len(line.split()) < 4 or any(line[:30] == x[:30] for x in lines): continue
+                if not re.search(r'\b[A-Z][A-Za-z0-9&]+(?:\s+[A-Z][A-Za-z0-9&]+)+', line): continue   # must name a company
+                lines.append(line)
+        lines = [x if x[-1] in '.!?' else x + '.' for x in lines]
+        body = lines[:9] or body
     m = AMOUNT_RE.search(title) or AMOUNT_RE.search(text[:400])
-    return {"hook": " ".join(title.split()[:8]), "body": sents, "cta": "Follow for daily startup news",
+    return {"hook": " ".join(title.split()[:8]), "body": body, "cta": "Follow for daily startup news",
             "amount": norm_amount(m.group(0)) if m else "", "caption": f"{title}\n\nSource: {item['source']}",
             "hashtags": DEFAULT_TAGS}
 
@@ -232,9 +399,9 @@ def estimate_words(text, dur):
         out.append({"w": w, "s": t, "e": t + d}); t += d
     return out
 
-async def _edge_tts(text, path):
+async def _edge_tts(text, path, rate=VOICE_RATE):
     import edge_tts
-    c = edge_tts.Communicate(text, VOICE, rate=VOICE_RATE, boundary="WordBoundary")
+    c = edge_tts.Communicate(text, VOICE, rate=rate, boundary="WordBoundary")
     words, audio = [], b""
     async for ch in c.stream():
         if ch["type"] == "audio": audio += ch["data"]
@@ -263,29 +430,65 @@ def gemini_tts(text, path):
     raise RuntimeError("TTS failed")
 
 def align_words(text, bwords):
-    """edge-tts word timings have no punctuation; map them back to the original tokens."""
+    """Maps edge-tts word timings back to the original tokens.
+    The voice engine sometimes times a whole phrase as one unit (e.g. "Rs 1,494 crore")
+    and sometimes gives no timing for numerals at all, so we match 1..7 tokens per unit
+    and interpolate anything that was left without a time."""
     toks = text.split()
     norm = lambda s: re.sub(r'\W+', '', s.lower())
+    ntoks = [norm(t) for t in toks]
     out, ti = [], 0
     for b in bwords:
         nb = norm(b["w"])
-        if not nb:
-            continue
-        for k in range(ti, min(ti + 4, len(toks))):
-            nt = norm(toks[k])
-            if nt and (nt == nb or nt.startswith(nb) or nb.startswith(nt)):
-                out.append({"w": toks[k], "s": b["s"], "e": b["e"]}); ti = k + 1
-                break
-        else:
-            out.append(b)
+        if not nb: continue
+        found = None                                   # (start index, length)
+        for k in range(ti, min(ti + 6, len(toks))):
+            cat = ""
+            for n in range(1, 8):
+                if k + n > len(toks): break
+                cat += ntoks[k + n - 1]
+                if cat == nb or cat.startswith(nb):
+                    found = (k, n); break
+                if len(cat) >= len(nb): break
+            if found: break
+        if found is None:
+            out.append({"w": b["w"], "s": b["s"], "e": b["e"]}); continue
+        k, n = found
+        for q in range(ti, k):                         # tokens the voice did not time
+            out.append({"w": toks[q], "s": None, "e": None})
+        ws = [len(toks[q]) + 1 for q in range(k, k + n)]
+        total, t, span = sum(ws), b["s"], b["e"] - b["s"]
+        for q, wt in zip(range(k, k + n), ws):
+            d = span * wt / total
+            out.append({"w": toks[q], "s": t, "e": t + d}); t += d
+        ti = k + n
+    for q in range(ti, len(toks)):
+        out.append({"w": toks[q], "s": None, "e": None})
+    i, m = 0, len(out)
+    while i < m:
+        if out[i]["s"] is not None:
+            i += 1; continue
+        j = i
+        while j < m and out[j]["s"] is None: j += 1
+        start = out[i - 1]["e"] if i > 0 else 0.0
+        end = out[j]["s"] if j < m else start + 0.45 * (j - i)
+        if end <= start: end = start + 0.3 * (j - i)
+        weights = [len(out[q]["w"]) + 2 for q in range(i, j)]
+        total, t = sum(weights) or 1, start
+        for q, wt in zip(range(i, j), weights):
+            d = (end - start) * wt / total
+            out[q]["s"], out[q]["e"] = t, t + d
+            t += d
+        i = j
     return out or bwords
 
-def tts(text, base):
+def tts(text, base, rate=None):
     """Returns (audio_path, words). Tries edge-tts, falls back to Gemini TTS."""
+    rate = rate or VOICE_RATE
     mp3 = base + ".mp3"
     for attempt in range(3):
         try:
-            words = asyncio.run(_edge_tts(text, mp3))
+            words = asyncio.run(_edge_tts(text, mp3, rate))
             if os.path.getsize(mp3) > 1000 and words:
                 return mp3, align_words(text, words)
         except Exception as e:
@@ -525,6 +728,12 @@ def main():
             hook_audio, _ = tts(script["hook"], base + "_hook")
             body_text = " ".join(script["body"]) + " " + script.get("cta", "")
             body_audio, words = tts(body_text, base + "_body")
+            total_dur = audio_duration(hook_audio) + GAP + audio_duration(body_audio)
+            limit = 42 if is_list_story(item["title"]) else 38
+            if total_dur > limit:
+                print(f"  Script runs {total_dur:.0f}s - speaking a little faster")
+                hook_audio, _ = tts(script["hook"], base + "_hook", rate="+22%")
+                body_audio, words = tts(body_text, base + "_body", rate="+22%")
             wav = base + ".wav"
             concat_audio([hook_audio, body_audio], wav)
             offset = audio_duration(hook_audio) + GAP
@@ -537,8 +746,10 @@ def main():
                 try: os.remove(p)
                 except Exception: pass
             tags = " ".join(script.get("hashtags") or DEFAULT_TAGS)
+            extra = [x for x in (item.get("_sources") or []) if x.lower() not in item["source"].lower()][:2]
+            src_line = "📰 Source: " + item["source"] + (f" + {', '.join(extra)}" if extra else "")
             caption = (f"🎬 <b>Ready to post!</b>\n\n{script['hook']}\n\n{script.get('caption', '')}\n\n"
-                       f"{tags}\n\n📰 Source: {item['source']}\n🔗 {item['link']}")
+                       f"{tags}\n\n{src_line}\n🔗 {item['link']}")
             sent = send_video(out, caption)
             print(f"  Saved: {out}")
         except Exception as e:
